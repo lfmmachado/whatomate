@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -16,6 +17,7 @@ import (
 	"github.com/shridarpatil/whatomate/internal/contactutil"
 	"github.com/shridarpatil/whatomate/internal/models"
 	"github.com/shridarpatil/whatomate/pkg/whatsapp"
+	"gorm.io/gorm"
 )
 
 func redactURLForLog(raw string) string {
@@ -131,6 +133,91 @@ type IncomingTextMessage struct {
 			Type  string `json:"type,omitempty"`
 		} `json:"phones,omitempty"`
 	} `json:"contacts,omitempty"`
+	// Referral is set when the user sent this message from a
+	// Click-to-WhatsApp ad or post.
+	Referral *whatsapp.Referral `json:"referral,omitempty"`
+}
+
+// storeContactBSUID saves the contact's BSUID when it is provided and changed.
+func (a *App) storeContactBSUID(contact *models.Contact, bsuid string) {
+	if bsuid == "" || contact.BSUID == bsuid {
+		return
+	}
+	if err := a.DB.Model(contact).Update("bs_uid", bsuid).Error; err != nil {
+		a.Log.Error("Failed to store contact BSUID", "error", err, "contact_id", contact.ID)
+		return
+	}
+	contact.BSUID = bsuid
+}
+
+// storeAdReferral saves an ad referral as the contact's latest one, in
+// metadata.ad_referral. It merges into the jsonb column, so other metadata
+// keys are kept even if they change at the same time. sentAt is when the
+// user sent the message. A referral older than the stored one is skipped, so
+// a retried or late webhook can't replace the contact's latest ad.
+func (a *App) storeAdReferral(contact *models.Contact, referral *whatsapp.Referral, sentAt time.Time) {
+	if referral == nil {
+		return
+	}
+	adReferral := contactAdReferral(referral, sentAt)
+	data, err := json.Marshal(adReferral)
+	if err != nil {
+		a.Log.Error("Failed to encode ad referral", "error", err, "contact_id", contact.ID)
+		return
+	}
+	// received_at is always UTC RFC 3339 with whole seconds, so comparing
+	// the strings compares the times.
+	result := a.DB.Model(contact).
+		Where("COALESCE(metadata->'ad_referral'->>'received_at', '') <= ?", adReferral["received_at"]).
+		Update("metadata",
+			gorm.Expr("COALESCE(metadata, '{}'::jsonb) || jsonb_build_object('ad_referral', ?::jsonb)", string(data)),
+		)
+	if result.Error != nil {
+		a.Log.Error("Failed to store ad referral", "error", result.Error, "contact_id", contact.ID)
+		return
+	}
+	if result.RowsAffected == 0 {
+		a.Log.Info("Skipped ad referral older than the contact's latest", "contact_id", contact.ID)
+		return
+	}
+	if contact.Metadata == nil {
+		contact.Metadata = models.JSONB{}
+	}
+	contact.Metadata["ad_referral"] = adReferral
+}
+
+// messageSentAt returns when the user sent msg, from its Unix timestamp. It
+// falls back to now if the timestamp is missing or invalid.
+func messageSentAt(msg IncomingTextMessage) time.Time {
+	if secs, err := strconv.ParseInt(msg.Timestamp, 10, 64); err == nil && secs > 0 {
+		return time.Unix(secs, 0)
+	}
+	return time.Now()
+}
+
+// contactAdReferral is the flat copy of a referral kept on the contact, so
+// the contact panel shows one row per field. It leaves out the ad's image
+// and video URLs because they are signed CDN links that expire. The
+// message keeps the full referral.
+func contactAdReferral(referral *whatsapp.Referral, receivedAt time.Time) map[string]any {
+	adReferral := map[string]any{"received_at": receivedAt.UTC().Format(time.RFC3339)}
+	set := func(key, value string) {
+		if value != "" {
+			adReferral[key] = value
+		}
+	}
+	set("source_type", referral.SourceType)
+	set("source_id", referral.SourceID)
+	set("source_url", referral.SourceURL)
+	set("headline", referral.Headline)
+	set("body", referral.Body)
+	set("media_type", referral.MediaType)
+	set("ctwa_clid", referral.CtwaClid)
+	if referral.WelcomeMessage != nil {
+		set("welcome_message", referral.WelcomeMessage.Text)
+	}
+	set("ref", referral.Ref)
+	return adReferral
 }
 
 // processIncomingMessageFull processes incoming WhatsApp messages with chatbot logic
@@ -162,11 +249,7 @@ func (a *App) processIncomingMessageFull(phoneNumberID string, msg IncomingTextM
 		return
 	}
 
-	// Store BSUID if provided and not already set
-	if msg.FromUserID != "" && contact.BSUID != msg.FromUserID {
-		a.DB.Model(contact).Update("bsuid", msg.FromUserID)
-		contact.BSUID = msg.FromUserID
-	}
+	a.storeContactBSUID(contact, msg.FromUserID)
 
 	// Dispatch webhook if new contact was created
 	if isNewContact {
@@ -185,13 +268,18 @@ func (a *App) processIncomingMessageFull(phoneNumberID string, msg IncomingTextM
 	buttonID := extracted.ButtonID
 	mediaInfo := extracted.Media
 	flowResponseData := extracted.FlowResponseData
+	flowResponseStored := extracted.FlowResponseStored
 
 	// Save incoming message to messages table (always, even if chatbot is disabled)
 	var replyToWAMID string
 	if msg.Context != nil && msg.Context.ID != "" {
 		replyToWAMID = msg.Context.ID
 	}
-	a.saveIncomingMessage(account, contact, msg.ID, messageType, messageText, mediaInfo, replyToWAMID)
+	// Store the referral on the contact only once the message carrying it is
+	// saved, so the contact never has a referral that no message or webhook has.
+	if a.saveIncomingMessage(account, contact, msg.ID, messageType, messageText, mediaInfo, replyToWAMID, flowResponseStored, msg.Referral) {
+		a.storeAdReferral(contact, msg.Referral, messageSentAt(msg))
+	}
 
 	// Clear chatbot tracking since client has replied
 	a.ClearContactChatbotTracking(contact.ID)
@@ -1388,6 +1476,9 @@ type ExtractedMessage struct {
 	Media            *MediaInfo
 	ButtonID         string         // used by chatbot routing only
 	FlowResponseData map[string]any // used by chatbot routing only
+	// FlowResponseStored is the same answers decoded with UseNumber, so numbers
+	// beyond float64 precision stay exact in the database and outgoing webhooks.
+	FlowResponseStored map[string]any
 }
 
 // extractMessageContent walks an IncomingTextMessage and returns the derived
@@ -1428,6 +1519,7 @@ func (a *App) extractMessageContent(ctx context.Context, msg IncomingTextMessage
 					a.Log.Error("Failed to parse flow response JSON", "error", err, "response_json", msg.Interactive.NFMReply.ResponseJSON)
 				} else {
 					extracted.FlowResponseData = responseData
+					extracted.FlowResponseStored = decodeExactJSON(msg.Interactive.NFMReply.ResponseJSON)
 					a.Log.Info("Parsed WhatsApp Flow response", "data", extracted.FlowResponseData)
 				}
 			}
@@ -1542,8 +1634,11 @@ type MediaInfo struct {
 	MediaFilename string
 }
 
-// saveIncomingMessage saves an incoming message to the messages table
-func (a *App) saveIncomingMessage(account *models.WhatsAppAccount, contact *models.Contact, whatsappMsgID, msgType, content string, mediaInfo *MediaInfo, replyToWAMID string) {
+// saveIncomingMessage saves an incoming message to the messages table. It
+// reports whether the message was saved. flowResponse is the parsed
+// response_json of a WhatsApp Flow submission (nfm_reply), nil for every
+// other message type.
+func (a *App) saveIncomingMessage(account *models.WhatsAppAccount, contact *models.Contact, whatsappMsgID, msgType, content string, mediaInfo *MediaInfo, replyToWAMID string, flowResponse map[string]any, referral *whatsapp.Referral) bool {
 	now := time.Now()
 
 	message := models.Message{
@@ -1569,6 +1664,11 @@ func (a *App) saveIncomingMessage(account *models.WhatsAppAccount, contact *mode
 		}
 	}
 
+	// Keep the ad referral exactly as Meta sent it.
+	if referral != nil {
+		message.Metadata = models.JSONB{"referral": referral}
+	}
+
 	// Add media fields if present
 	if mediaInfo != nil {
 		message.MediaURL = mediaInfo.MediaURL
@@ -1576,9 +1676,16 @@ func (a *App) saveIncomingMessage(account *models.WhatsAppAccount, contact *mode
 		message.MediaFilename = mediaInfo.MediaFilename
 	}
 
+	// Keep the answers of a WhatsApp Flow submission. They are otherwise only
+	// used for chatbot routing, and the message body is just WhatsApp's
+	// generic "Sent" text.
+	if len(flowResponse) > 0 {
+		message.FlowResponse = models.JSONB(flowResponse)
+	}
+
 	if err := a.DB.Create(&message).Error; err != nil {
 		a.Log.Error("Failed to save incoming message", "error", err)
-		return
+		return false
 	}
 
 	// If the chatbot will handle this conversation (enabled + no active
@@ -1627,7 +1734,10 @@ func (a *App) saveIncomingMessage(account *models.WhatsAppAccount, contact *mode
 		ReplyToMessageID: replyToMessageIDString(&message),
 		WhatsAppAccount:  account.Name,
 		Direction:        models.DirectionIncoming,
+		FlowResponse:     message.FlowResponse,
+		Referral:         referral,
 	})
+	return true
 }
 
 // isWithinBusinessHours checks if current time is within configured business hours
@@ -1685,4 +1795,16 @@ func replyToMessageIDString(m *models.Message) string {
 		return ""
 	}
 	return m.ReplyToMessageID.String()
+}
+
+// decodeExactJSON decodes a JSON object keeping numbers as json.Number, so
+// large integers are not rounded through float64. It returns nil on error.
+func decodeExactJSON(raw string) map[string]any {
+	dec := json.NewDecoder(strings.NewReader(raw))
+	dec.UseNumber()
+	var out map[string]any
+	if err := dec.Decode(&out); err != nil {
+		return nil
+	}
+	return out
 }
