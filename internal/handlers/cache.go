@@ -24,6 +24,7 @@ const (
 	userPermissionsCacheTTL = 6 * time.Hour
 	rolePermissionsCacheTTL = 6 * time.Hour
 	tagsCacheTTL            = 6 * time.Hour
+	maskPhoneNumbersTTL     = 6 * time.Hour
 
 	// Cache key prefixes
 	settingsCachePrefix        = "chatbot:settings:"
@@ -36,6 +37,7 @@ const (
 	userPermissionsCachePrefix = "permissions:user:"
 	rolePermissionsCachePrefix = "permissions:role:"
 	tagsCachePrefix            = "tags:"
+	maskPhoneNumbersPrefix     = "org:mask_phone_numbers:"
 )
 
 // chatbotSettingsCache is used for caching since AI.APIKey has json:"-" tag
@@ -264,6 +266,12 @@ func (a *App) InvalidateWhatsAppAccountCache(phoneID string) {
 	a.Redis.Del(ctx, cacheKey)
 }
 
+// webhookCache is used for caching since Secret has json:"-" tag
+type webhookCache struct {
+	models.Webhook
+	Secret string `json:"secret"`
+}
+
 // getWebhooksCached retrieves active webhooks for an organization from cache or database
 func (a *App) getWebhooksCached(orgID uuid.UUID) ([]models.Webhook, error) {
 	ctx := context.Background()
@@ -272,8 +280,13 @@ func (a *App) getWebhooksCached(orgID uuid.UUID) ([]models.Webhook, error) {
 	// Try cache first
 	cached, err := a.Redis.Get(ctx, cacheKey).Result()
 	if err == nil && cached != "" {
-		var webhooks []models.Webhook
-		if err := json.Unmarshal([]byte(cached), &webhooks); err == nil {
+		var cacheData []webhookCache
+		if err := json.Unmarshal([]byte(cached), &cacheData); err == nil {
+			webhooks := make([]models.Webhook, len(cacheData))
+			for i := range cacheData {
+				webhooks[i] = cacheData[i].Webhook
+				webhooks[i].Secret = cacheData[i].Secret
+			}
 			return webhooks, nil
 		}
 	}
@@ -284,8 +297,12 @@ func (a *App) getWebhooksCached(orgID uuid.UUID) ([]models.Webhook, error) {
 		return nil, err
 	}
 
-	// Cache the result
-	if data, err := json.Marshal(webhooks); err == nil {
+	// Cache the result (include Secret explicitly since it has json:"-")
+	cacheData := make([]webhookCache, len(webhooks))
+	for i := range webhooks {
+		cacheData[i] = webhookCache{Webhook: webhooks[i], Secret: webhooks[i].Secret}
+	}
+	if data, err := json.Marshal(cacheData); err == nil {
 		a.Redis.Set(ctx, cacheKey, data, webhooksCacheTTL)
 	}
 
@@ -296,6 +313,46 @@ func (a *App) getWebhooksCached(orgID uuid.UUID) ([]models.Webhook, error) {
 func (a *App) InvalidateWebhooksCache(orgID uuid.UUID) {
 	ctx := context.Background()
 	cacheKey := fmt.Sprintf("%s%s", webhooksCachePrefix, orgID.String())
+	a.Redis.Del(ctx, cacheKey)
+}
+
+// getMaskPhoneNumbersCached reads an organization's mask_phone_numbers setting
+// from cache or database. A missing organization reads as false and is not
+// cached.
+func (a *App) getMaskPhoneNumbersCached(orgID any) bool {
+	ctx := context.Background()
+	cacheKey := fmt.Sprintf("%s%v", maskPhoneNumbersPrefix, orgID)
+
+	if a.Redis != nil {
+		if cached, err := a.Redis.Get(ctx, cacheKey).Result(); err == nil {
+			return cached == "1"
+		}
+	}
+
+	var org models.Organization
+	if err := a.DB.Select("settings").Where("id = ?", orgID).First(&org).Error; err != nil {
+		return false
+	}
+	mask, _ := org.Settings["mask_phone_numbers"].(bool)
+
+	if a.Redis != nil {
+		value := "0"
+		if mask {
+			value = "1"
+		}
+		a.Redis.Set(ctx, cacheKey, value, maskPhoneNumbersTTL)
+	}
+	return mask
+}
+
+// InvalidateMaskPhoneNumbersCache invalidates the cached mask_phone_numbers
+// setting for an organization
+func (a *App) InvalidateMaskPhoneNumbersCache(orgID uuid.UUID) {
+	if a.Redis == nil {
+		return
+	}
+	ctx := context.Background()
+	cacheKey := fmt.Sprintf("%s%s", maskPhoneNumbersPrefix, orgID.String())
 	a.Redis.Del(ctx, cacheKey)
 }
 

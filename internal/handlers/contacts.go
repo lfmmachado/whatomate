@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -55,6 +56,7 @@ type MessageResponse struct {
 	MediaMimeType    string               `json:"media_mime_type,omitempty"`
 	MediaFilename    string               `json:"media_filename,omitempty"`
 	InteractiveData  models.JSONB         `json:"interactive_data,omitempty"`
+	FlowResponse     models.JSONB         `json:"flow_response,omitempty"`
 	Status           models.MessageStatus `json:"status"`
 	WAMID            string               `json:"wamid"`
 	Error            string               `json:"error_message"`
@@ -94,6 +96,8 @@ func (a *App) ListContacts(r *fastglue.Request) error {
 	pg := parsePagination(r)
 	search := string(r.RequestCtx.QueryArgs().Peek("search"))
 	tagsParam := string(r.RequestCtx.QueryArgs().Peek("tags"))
+	// assigned=me: contacts assigned to the caller; assigned=none: unassigned contacts.
+	assigned := string(r.RequestCtx.QueryArgs().Peek("assigned"))
 
 	var contacts []models.Contact
 	query := a.ScopeToOrg(a.DB, userID, orgID)
@@ -101,6 +105,13 @@ func (a *App) ListContacts(r *fastglue.Request) error {
 	// Users without contacts:read permission can only see contacts assigned to them
 	// or contacts with an active chat transfer to them
 	query = a.scopeAssignedContact(query, userID, orgID)
+
+	switch assigned {
+	case "me":
+		query = query.Where("assigned_user_id = ?", userID)
+	case "none":
+		query = query.Where("assigned_user_id IS NULL")
+	}
 
 	if search != "" {
 		// Limit search string length to prevent abuse
@@ -354,7 +365,7 @@ func (a *App) GetMessages(r *fastglue.Request) error {
 			messages[i], messages[j] = messages[j], messages[i]
 		}
 
-		response := a.buildMessagesResponse(messages)
+		response := a.buildMessagesResponse(messages, a.ShouldMaskPhoneNumbers(orgID))
 		return r.SendEnvelope(map[string]any{
 			"messages": response,
 			"total":    total,
@@ -389,7 +400,7 @@ func (a *App) GetMessages(r *fastglue.Request) error {
 	// Mark messages as read
 	a.markMessagesAsRead(orgID, contactID, &contact)
 
-	response := a.buildMessagesResponse(messages)
+	response := a.buildMessagesResponse(messages, a.ShouldMaskPhoneNumbers(orgID))
 	return r.SendEnvelope(map[string]any{
 		"messages": response,
 		"total":    total,
@@ -400,7 +411,7 @@ func (a *App) GetMessages(r *fastglue.Request) error {
 }
 
 // buildMessagesResponse converts messages to response format
-func (a *App) buildMessagesResponse(messages []models.Message) []MessageResponse {
+func (a *App) buildMessagesResponse(messages []models.Message, maskPhones bool) []MessageResponse {
 	response := make([]MessageResponse, len(messages))
 	for i, m := range messages {
 		var content any
@@ -420,6 +431,7 @@ func (a *App) buildMessagesResponse(messages []models.Message) []MessageResponse
 			MediaMimeType:   m.MediaMimeType,
 			MediaFilename:   m.MediaFilename,
 			InteractiveData: m.InteractiveData,
+			FlowResponse:    maskFlowResponse(m.FlowResponse, maskPhones),
 			Status:          m.Status,
 			WAMID:           m.WhatsAppMessageID,
 			Error:           m.ErrorMessage,
@@ -1162,7 +1174,7 @@ func (a *App) AssignContact(r *fastglue.Request) error {
 	// If assigning to a user, verify they exist in the same org
 	if req.UserID != nil {
 		var user models.User
-		if err := a.DB.Where("id = ? AND organization_id = ?", req.UserID, orgID).First(&user).Error; err != nil {
+		if err := models.ActiveUsersInOrganization(a.DB, orgID).Where("id = ?", req.UserID).First(&user).Error; err != nil {
 			return r.SendErrorEnvelope(fasthttp.StatusBadRequest, "User not found", nil, "")
 		}
 	}
@@ -1459,6 +1471,7 @@ type UpdateContactRequest struct {
 	Metadata           *map[string]any `json:"metadata"`
 	AssignedUserID     *uuid.UUID      `json:"assigned_user_id"`
 	ClearAssignedAgent *bool           `json:"clear_assigned_agent"`
+	MarketingOptOut    *bool           `json:"marketing_opt_out"`
 }
 
 // UpdateContact updates an existing contact
@@ -1509,11 +1522,14 @@ func (a *App) UpdateContact(r *fastglue.Request) error {
 	if req.Metadata != nil {
 		updates["metadata"] = models.JSONB(*req.Metadata)
 	}
+	if req.MarketingOptOut != nil {
+		updates["marketing_opt_out"] = *req.MarketingOptOut
+	}
 	if req.ClearAssignedAgent != nil && *req.ClearAssignedAgent {
 		updates["assigned_user_id"] = nil
 	} else if req.AssignedUserID != nil {
 		var user models.User
-		if err := a.DB.Where("id = ? AND organization_id = ?", req.AssignedUserID, orgID).First(&user).Error; err != nil {
+		if err := models.ActiveUsersInOrganization(a.DB, orgID).Where("id = ?", req.AssignedUserID).First(&user).Error; err != nil {
 			return r.SendErrorEnvelope(fasthttp.StatusBadRequest, "Assigned user not found", nil, "")
 		}
 		updates["assigned_user_id"] = req.AssignedUserID
@@ -1621,4 +1637,99 @@ func (a *App) buildContactResponse(contact *models.Contact, orgID uuid.UUID) Con
 		CreatedAt:          contact.CreatedAt,
 		UpdatedAt:          contact.UpdatedAt,
 	}
+}
+
+// maskFlowResponse returns a copy of a Flow submission with every answer that
+// is shaped like a phone number masked, for organizations that mask phone
+// numbers. Contacts can type phone numbers into Flow fields, so they are
+// masked like profile names. Outgoing webhooks keep the original answers.
+func maskFlowResponse(response models.JSONB, mask bool) models.JSONB {
+	if !mask || response == nil {
+		return response
+	}
+	masked := make(models.JSONB, len(response))
+	for key, value := range response {
+		masked[key] = maskFlowValue(value)
+	}
+	return masked
+}
+
+func maskFlowValue(value any) any {
+	switch v := value.(type) {
+	case string:
+		if isPhoneShapedAnswer(v) {
+			return utils.MaskPhoneNumber(v)
+		}
+		return v
+	case json.Number:
+		return maskNumberIfPhone(value, v.String())
+	case float64:
+		return maskNumberIfPhone(value, strconv.FormatFloat(v, 'f', -1, 64))
+	case []any:
+		out := make([]any, len(v))
+		for i, item := range v {
+			out[i] = maskFlowValue(item)
+		}
+		return out
+	case map[string]any:
+		out := make(map[string]any, len(v))
+		for k, item := range v {
+			out[k] = maskFlowValue(item)
+		}
+		return out
+	default:
+		return value
+	}
+}
+
+// maskNumberIfPhone masks a numeric answer only when it is shaped like a phone
+// number, keeping other numbers (counts, amounts) as numbers.
+func maskNumberIfPhone(value any, text string) any {
+	if isPhoneShapedAnswer(text) {
+		return utils.MaskPhoneNumber(text)
+	}
+	return value
+}
+
+// phoneShapedAnswer matches an optional "+" or "(+" followed by digits and
+// the separators people type in phone numbers: spaces, dashes, dots, slashes
+// and brackets.
+var phoneShapedAnswer = regexp.MustCompile(`^[+(]*[0-9][0-9 ()./\x{00A0}-]*$`)
+
+// answerDateLayouts are the date formats that phoneShapedAnswer also matches.
+// The DatePicker and CalendarPicker components send "2006-01-02".
+var answerDateLayouts = func() []string {
+	var layouts []string
+	for _, sep := range []string{"-", "/", "."} {
+		layouts = append(layouts,
+			"2006"+sep+"01"+sep+"02",
+			"02"+sep+"01"+sep+"2006",
+			"01"+sep+"02"+sep+"2006")
+	}
+	return layouts
+}()
+
+// isPhoneShapedAnswer reports whether a Flow answer is shaped like a phone
+// number: an optional "+", then 7 to 15 digits with spaces, dashes, dots,
+// slashes or brackets. Dates such as "2026-12-21" have the same shape and are
+// left alone. A bare 13-digit number is still masked: a millisecond timestamp
+// (sent by DatePicker before Flow JSON 5.0) cannot be told apart from a
+// 13-digit phone number.
+func isPhoneShapedAnswer(s string) bool {
+	s = strings.TrimSpace(s)
+	if !phoneShapedAnswer.MatchString(s) {
+		return false
+	}
+	for _, layout := range answerDateLayouts {
+		if _, err := time.Parse(layout, s); err == nil {
+			return false
+		}
+	}
+	digits := 0
+	for _, c := range s {
+		if c >= '0' && c <= '9' {
+			digits++
+		}
+	}
+	return digits >= 7 && digits <= 15
 }
